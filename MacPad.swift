@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import Combine
 import CoreAudio
 import AudioToolbox
@@ -175,6 +176,30 @@ struct Strings {
         }
     }
 
+    var hudToggle: String {
+        switch lang {
+        case .ru: return "HUD остров"
+        case .en: return "HUD island"
+        case .ar: return "مؤشر الجزيرة"
+        }
+    }
+
+    var mutedSubtitle: String {
+        switch lang {
+        case .ru: return "Без звука"
+        case .en: return "Muted"
+        case .ar: return "مكتوم"
+        }
+    }
+
+    var unmutedSubtitle: String {
+        switch lang {
+        case .ru: return "Звук вкл."
+        case .en: return "Unmuted"
+        case .ar: return "مفعل"
+        }
+    }
+
     var launchAtLogin: String {
         switch lang {
         case .ru: return "Автозапуск"
@@ -308,6 +333,7 @@ enum EdgeKind: String, CaseIterable {
 enum AppSettingsKeys {
     static let language = "macpad.language"
     static let isEnabled = "macpad.isEnabled"
+    static let hudEnabled = "macpad.hudEnabled"
 
     static let topEnabled = "macpad.top.enabled"
     static let bottomEnabled = "macpad.bottom.enabled"
@@ -335,6 +361,7 @@ enum AppSettingsKeys {
 final class MacPadStore: ObservableObject {
     @AppStorage(AppSettingsKeys.language) var languageRaw: String = AppLanguage.ru.rawValue
     @AppStorage(AppSettingsKeys.isEnabled) var isEnabled: Bool = true
+    @AppStorage(AppSettingsKeys.hudEnabled) var hudEnabled: Bool = true
 
     // Изначально включены только Верх и Низ
     @AppStorage(AppSettingsKeys.topEnabled) var topEnabled: Bool = true
@@ -417,6 +444,201 @@ final class MacPadStore: ObservableObject {
             launchAtLoginEnabled = LaunchAtLogin.isEnabled
             launchAtLoginError = error.localizedDescription
         }
+    }
+}
+
+// MARK: - Dynamic Island HUD (чёрная капсула из-под чёлки)
+
+struct HUDPayload: Equatable {
+    let title: String
+    let subtitle: String?
+    let symbolName: String
+    let progress: Double? // 0...1 для шкалы, nil для дискретных действий
+    let accentColor: Color
+}
+
+@MainActor
+private final class HUDViewModel: ObservableObject {
+    @Published var payload: HUDPayload
+    @Published var isPresented: Bool = false
+
+    init(payload: HUDPayload) {
+        self.payload = payload
+    }
+}
+
+private struct IslandHUDView: View {
+    @ObservedObject var vm: HUDViewModel
+
+    var body: some View {
+        let p = vm.payload
+
+        HStack(spacing: 10) {
+            Image(systemName: p.symbolName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(p.accentColor)
+                .frame(width: 20)
+
+            Text(p.title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            if let progress = p.progress {
+                let clamped = progress.clamped(to: 0...1)
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.18))
+                        Capsule()
+                            .fill(p.accentColor)
+                            .frame(width: max(4, geo.size.width * clamped))
+                    }
+                }
+                .frame(width: 84, height: 5)
+
+                Text("\(Int(round(clamped * 100)))%")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 36, alignment: .trailing)
+            } else if let subtitle = p.subtitle {
+                Text(subtitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(width: 340, height: 42)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color.black)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                )
+        )
+        .shadow(color: Color.black.opacity(0.55), radius: 14, y: 6)
+        .offset(y: vm.isPresented ? 0 : -46)
+        .scaleEffect(x: vm.isPresented ? 1.0 : 0.86, y: vm.isPresented ? 1.0 : 0.65, anchor: .top)
+        .opacity(vm.isPresented ? 1.0 : 0.0)
+        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: vm.isPresented)
+    }
+}
+
+@MainActor
+final class HUDController {
+    static let shared = HUDController()
+
+    private let panelSize = NSSize(width: 360, height: 64)
+    private var panel: NSPanel?
+    private var viewModel: HUDViewModel?
+    private var hideWorkItem: DispatchWorkItem?
+    private var cleanupWorkItem: DispatchWorkItem?
+
+    private init() {}
+
+    func show(_ payload: HUDPayload, duration: TimeInterval = 1.35) {
+        cleanupWorkItem?.cancel()
+        cleanupWorkItem = nil
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+
+        let panel = ensurePanel()
+        let vm = ensureViewModel(initial: payload)
+        vm.payload = payload
+
+        positionPanelAtNotch(panel)
+        panel.orderFrontRegardless()
+
+        if !vm.isPresented {
+            DispatchQueue.main.async {
+                vm.isPresented = true
+            }
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.hide()
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    func hide() {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+
+        guard let vm = viewModel, let panel else { return }
+        vm.isPresented = false
+
+        let cleanup = DispatchWorkItem { [weak panel] in
+            panel?.orderOut(nil)
+        }
+        cleanupWorkItem = cleanup
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: cleanup)
+    }
+
+    private func ensureViewModel(initial: HUDPayload) -> HUDViewModel {
+        if let viewModel { return viewModel }
+        let vm = HUDViewModel(payload: initial)
+        viewModel = vm
+        return vm
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
+
+        let vm = ensureViewModel(initial: HUDPayload(
+            title: "MacPad",
+            subtitle: nil,
+            symbolName: "sparkles",
+            progress: nil,
+            accentColor: .orange
+        ))
+
+        let p = NSPanel(
+            contentRect: NSRect(origin: .zero, size: panelSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = .statusBar
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+        let hosting = NSHostingView(rootView: IslandHUDView(vm: vm))
+        hosting.frame = NSRect(origin: .zero, size: panelSize)
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        p.contentView = hosting
+
+        panel = p
+        return p
+    }
+
+    private func positionPanelAtNotch(_ panel: NSPanel) {
+        let mouseLoc = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        guard let screen else { return }
+
+        let frame = screen.frame
+        let topInset: CGFloat
+        if #available(macOS 12.0, *) {
+            topInset = max(screen.safeAreaInsets.top, 6)
+        } else {
+            topInset = 6
+        }
+
+        let x = frame.midX - panelSize.width / 2
+        let y = frame.maxY - topInset - panelSize.height + 6
+        panel.setFrame(NSRect(x: x, y: y, width: panelSize.width, height: panelSize.height), display: false)
     }
 }
 
@@ -998,31 +1220,82 @@ final class GestureEngine: ObservableObject {
         case .volume:
             let res = SystemControls.adjustVolume(by: step)
             store.lastVolume = res.value
-            store.statusMessage = s.statusText(.volume, percent: Int(round(res.value * 100)), fallback: !res.appliedToSystem)
+            let pct = Int(round(res.value * 100))
+            store.statusMessage = s.statusText(.volume, percent: pct, fallback: !res.appliedToSystem)
+            if store.hudEnabled {
+                HUDController.shared.show(HUDPayload(
+                    title: s.actionVolume,
+                    subtitle: nil,
+                    symbolName: res.value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                    progress: Double(res.value),
+                    accentColor: .orange
+                ))
+            }
         case .keyboardBacklight:
             let res = SystemControls.adjustKeyboardBrightness(by: step, fallbackCurrent: store.lastKeyboardBrightness)
             store.lastKeyboardBrightness = res.value
-            store.statusMessage = s.statusText(.keyboardBacklight, percent: Int(round(res.value * 100)), fallback: !res.appliedToSystem)
+            let pct = Int(round(res.value * 100))
+            store.statusMessage = s.statusText(.keyboardBacklight, percent: pct, fallback: !res.appliedToSystem)
+            if store.hudEnabled {
+                HUDController.shared.show(HUDPayload(
+                    title: s.actionKeyboardBacklight,
+                    subtitle: nil,
+                    symbolName: "keyboard.fill",
+                    progress: Double(res.value),
+                    accentColor: .cyan
+                ))
+            }
         case .screenBrightness:
             let res = SystemControls.adjustScreenBrightness(by: step, fallbackCurrent: store.lastScreenBrightness)
             store.lastScreenBrightness = res.value
-            store.statusMessage = s.statusText(.screenBrightness, percent: Int(round(res.value * 100)), fallback: !res.appliedToSystem)
+            let pct = Int(round(res.value * 100))
+            store.statusMessage = s.statusText(.screenBrightness, percent: pct, fallback: !res.appliedToSystem)
+            if store.hudEnabled {
+                HUDController.shared.show(HUDPayload(
+                    title: s.actionScreenBrightness,
+                    subtitle: nil,
+                    symbolName: "sun.max.fill",
+                    progress: Double(res.value),
+                    accentColor: .orange
+                ))
+            }
         case .muteToggle:
             let res = SystemControls.toggleMute(fallbackMuted: store.isMuted)
             store.isMuted = res.muted
             store.statusMessage = s.statusText(.muteToggle, percent: res.muted ? 0 : 100, fallback: !res.appliedToSystem)
+            if store.hudEnabled {
+                HUDController.shared.show(HUDPayload(
+                    title: s.actionMuteToggle,
+                    subtitle: res.muted ? s.mutedSubtitle : s.unmutedSubtitle,
+                    symbolName: res.muted ? "speaker.slash.fill" : "speaker.fill",
+                    progress: nil,
+                    accentColor: .orange
+                ))
+            }
         case .playPause:
             SystemControls.sendMediaKey(NX_KEYTYPE_PLAY)
             store.statusMessage = s.statusText(.playPause)
+            if store.hudEnabled {
+                HUDController.shared.show(HUDPayload(title: s.actionPlayPause, subtitle: nil, symbolName: "playpause.fill", progress: nil, accentColor: .green))
+            }
         case .nextTrack:
             SystemControls.sendMediaKey(NX_KEYTYPE_NEXT)
             store.statusMessage = s.statusText(.nextTrack)
+            if store.hudEnabled {
+                HUDController.shared.show(HUDPayload(title: s.actionNextTrack, subtitle: nil, symbolName: "forward.end.fill", progress: nil, accentColor: .green))
+            }
         case .previousTrack:
             SystemControls.sendMediaKey(NX_KEYTYPE_PREVIOUS)
             store.statusMessage = s.statusText(.previousTrack)
+            if store.hudEnabled {
+                HUDController.shared.show(HUDPayload(title: s.actionPreviousTrack, subtitle: nil, symbolName: "backward.end.fill", progress: nil, accentColor: .green))
+            }
         case .lockDisplay:
             SystemControls.sleepDisplay()
             store.statusMessage = s.statusText(.lockDisplay)
+            if store.hudEnabled {
+                HUDController.shared.show(HUDPayload(title: s.actionLockDisplay, subtitle: nil, symbolName: "moon.fill", progress: nil, accentColor: .purple))
+            }
         }
     }
 
@@ -1377,6 +1650,10 @@ struct MainPopoverView: View {
                 .font(.caption)
                 .toggleStyle(.checkbox)
 
+                Toggle(s.hudToggle, isOn: $store.hudEnabled)
+                    .font(.caption)
+                    .toggleStyle(.checkbox)
+
                 Spacer()
 
                 Button(s.restartTrackpad) {
@@ -1400,7 +1677,7 @@ struct MainPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 392)
+        .frame(width: 430)
         .environment(\.layoutDirection, store.language.layoutDirection)
         .onAppear {
             store.launchAtLoginEnabled = LaunchAtLogin.isEnabled
