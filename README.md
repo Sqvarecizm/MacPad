@@ -5,7 +5,6 @@
 [![Platform](https://img.shields.io/badge/platform-macOS-blue.svg)]()
 [![Language](https://img.shields.io/badge/language-Swift-orange.svg)]()
 [![UI](https://img.shields.io/badge/UI-SwiftUI-purple.svg)]()
-[![License](https://img.shields.io/badge/license-MIT-green.svg)]()
 
 ---
 
@@ -123,14 +122,6 @@
 2. تأكد من تفعيل `LSUIElement = YES` في هدف `MacPad`، وربط `Assets.xcassets` (`AppIcon` و `MacPadIcon` / `MacPad.png`).
 3. أنشئ **Archive** (`Product → Archive`) وحزّم `MacPad.app` داخل `MacPad.dmg` عند الحاجة.
 
----
-
-## 📸 Preview
-
-<!-- Add screenshots / GIFs here -->
-| Menu Bar Popover | Zones Visualizer |
-|:-:|:-:|
-| _screenshot_ | _screenshot_ |
 
 ---
 
@@ -140,11 +131,6 @@ Contributions, issues, and feature requests are welcome! Feel free to open an [i
 
 ---
 
-## 📄 License
-
-This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
-
----
 
 <p align="center">
   <b>MacPad</b> — Trackpad gestures, <i>refined</i>.
